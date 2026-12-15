@@ -150,7 +150,7 @@ ID, skip ahead to Step 5 (match is already determined).
 1. Resolve the entity. Try `erpInvoices` first, then `erpBills` if it's not an invoice (or vice versa if the
    user said "bill"). For **invoices**, include the embedded suggestions:
    ```graphql
-   query GetInvoice($id: Float, $text: String) {
+   query GetInvoice($id: ID, $text: String) {
      erpInvoices(id: $id, freeText: $text, first: 1) {
        results {
          id invoiceNumber customerName origAmount balance dateCreated dueDate billingStatus
@@ -214,23 +214,29 @@ on)."*
 
 Once a match pair is chosen:
 
-1. **Deposit account (for `matchApAr.depositAccountId`).** This is an **ERP integration account**
-   (the GL account in Xero/QBO/NetSuite that the bill will post against — e.g. "Crypto Wallet – ETH",
-   "Cash and cash equivalents"). It is NOT a tres internal/wallet account. The schema FK is against
-   `schema_integrationaccount`; the value lives on `ErpBill.depositAccount` / `ErpInvoice.depositAccount`
-   as `IntegrationAccountQuery { id name type value }`.
+1. **Payment account (for `matchApAr` → `accounts.depositAccountId`).** This is an **ERP integration
+   account** (the GL account in Xero/QBO/NetSuite the payment posts against — e.g. "Crypto Wallet – ETH",
+   "Cash and cash equivalents"). It is NOT a tres internal/wallet account. The match saves it on the
+   **sub-transaction's specific ERP rule**, not on the bill/invoice — so always ask; don't look for a
+   pre-set account on the bill/invoice.
 
-   Resolution order:
-   1. **Use the pre-set one on the bill/invoice.** When the entity was created in the ERP, the user
-      typically already picked a deposit account. Read `erpBills.results[].depositAccount.id` (or
-      `erpInvoices.results[].depositAccount.id`). If it's non-null, use that id as `depositAccountId`
-      and just mention it in the summary — no prompt.
-   2. **Otherwise ask.** Query `integrationAccount(integration: <erpId>, first: 100)` and show the
-      user the ASSET-type accounts (cash/wallet/crypto GL accounts) as a numbered list; capture the
-      chosen `integrationAccount.id`.
-   3. `paymentToInternalAccounts` maps *wallet → asset* on the tres side and is useful for payout
-      workflows — it is **not** the source of `depositAccountId` for `matchApAr`. Don't reach for it
-      here.
+   Fetch the ERP's accounts with their payment eligibility:
+   ```graphql
+   query PaymentAccounts($erpId: ID!) {
+     integrationAccount(integration: $erpId, isDeleted: false, limit: 500) {
+       results { id name type currency erpAccountType eligibleForBillPayment eligibleForInvoicePayment }
+     }
+   }
+   ```
+   Keep only the accounts the ERP accepts a payment on: `eligibleForBillPayment == true` for a **bill**,
+   `eligibleForInvoicePayment == true` for an **invoice**. Show those as a numbered list (by `name`) and
+   capture the chosen `id`. Never offer an ineligible account — the ERP rejects the payment when it syncs
+   (e.g. QBO bill payments need a Bank account). If no account is eligible, tell the user to enable one in
+   the ERP (Xero: a bank account or "enable payments to this account"; QBO: a Bank account, or Other Current
+   Asset for invoices), then stop.
+
+   `paymentToInternalAccounts` maps *wallet → asset* on the tres side for payout workflows — it is **not**
+   the source of the payment account here.
 
 2. **Fiat alignment.** Compare the sub-tx `fiatValue` to the invoice/bill `origAmount`. Three cases:
    - `fiatValue` is **null or 0**: ask *"This transaction has no fiat value set. Align it to ${origAmount}
@@ -246,7 +252,7 @@ Once a match pair is chosen:
 
 ## Step 6 — Confirm and apply
 
-Show this summary table — use **human-readable values only**: tx hash (truncated), deposit account **name**
+Show this summary table — use **human-readable values only**: tx hash (truncated), payment account **name**
 (never its id), invoice/bill number or customer/vendor name. Internal IDs (`subTxId`, `depositAccountId`,
 DB `entityId`) are for the mutation payload, never for the user.
 
@@ -254,7 +260,7 @@ DB `entityId`) are for the mutation payload, never for the user.
 |---|---|
 | Transaction | `0xabcd…1234` · {asset.symbol} {amount} · ${fiatValue} |
 | Invoice/Bill | `{invoiceNumber or billNumber}` · {customer/vendor} · ${origAmount} {currency} |
-| Payment account | {depositAccount.name} |
+| Payment account | {chosen integration account name} |
 | Align fiat | yes → ${origAmount} / no |
 | Sync to ERP after match | yes / no |
 
@@ -269,11 +275,21 @@ Then run mutations in this order, reporting the result of each:
    ```graphql
    mutation Match($entityType: String!, $matches: [SubTxMatchInput]!) {
      matchApAr(entityType: $entityType, matches: $matches) {
-       results { subTxId entityId depositAccountId }
+       results { subTxId entityId accountsScope depositAccountId }
      }
    }
    ```
-   Variables:
+   Example variables:
+   ```json
+   {
+     "entityType": "bill",
+     "matches": [
+       { "subTxId": "4548595830", "entityId": 1234,
+         "accounts": { "scope": "SUB_TRANSACTION", "depositAccountId": 567 } }
+     ]
+   }
+   ```
+   Fields:
    - `entityType`: **lowercase** — `"invoice"` or `"bill"`. Uppercase values are rejected with
      `Invalid entity_type`.
    - `matches[].subTxId`: string (e.g. `"4548595830"`).
@@ -281,7 +297,12 @@ Then run mutations in this order, reporting the result of each:
      / `erpBills.results[].id`), NOT the human-facing `invoiceNumber`/`billNumber`. Passing a string
      errors with *"Int cannot represent non-integer value"*; passing a bill number looks up nothing
      and errors with *"One or more Bill IDs not found"*.
-   - `matches[].depositAccountId`: **integer** — the integration account id (see Step 5).
+   - `matches[].accounts`: **always** `{ scope: SUB_TRANSACTION, depositAccountId: <integer id from Step 5> }`.
+     `SUB_TRANSACTION` saves the payment account on this sub-transaction's specific ERP rule. **Never send
+     `scope: BILL`** — it is deprecated: it saves the account on the bill/invoice instead of the ERP rule. There is no top-level `depositAccountId` on `SubTxMatchInput`; it only goes inside `accounts`.
+     Leave `differenceAccountId` and `settlement` out — the org's defaults apply.
+   - Check the result: `accountsScope` should be `SUB_TRANSACTION` and `depositAccountId` the account you
+     sent.
 
 2. **Fiat alignment (only if user opted in):**
    ```graphql
@@ -304,7 +325,7 @@ Then run mutations in this order, reporting the result of each:
    `entitySourceType` mirrors `entityType` from the match call.
 
 When reporting results back to the user, refer to the transaction by its **tx hash** (truncated) and the
-deposit account by **name** — never by `subTxId` or `depositAccountId`. Those internal IDs are for debugging,
+payment account by **name** — never by `subTxId` or `depositAccountId`. Those internal IDs are for debugging,
 not user output.
 
 If any mutation errors, surface the error message verbatim and offer to retry. The match is the one that
@@ -332,7 +353,7 @@ Ask: *"Match another transaction or invoice/bill? (y/n)"*
 | Fetch invoices (with embedded suggestions) | `erpInvoices` | query |
 | Fetch bills (with embedded suggestions) | `erpBills` | query |
 | Pre-computed sub-tx → invoice match suggestions | `subTransactionToInvoiceMatchSuggestions` | query |
-| COA-mapped payment accounts | `paymentToInternalAccounts` | query |
+| ERP payment accounts + eligibility | `integrationAccount` (`eligibleForBillPayment` / `eligibleForInvoicePayment`) | query |
 | Match sub-tx ↔ invoice/bill | `matchApAr` | mutation |
 | Align fiat value | `setManualFiatValue` (verify args at runtime) | mutation |
 | Sync transactions to the ERP | `syncSpecificTransactions` | mutation |
