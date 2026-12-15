@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.2] - 2026-12-15
+
+### Changed
+- `tres-invoice-bill-matching` — AP/AR payment accounts are now saved on the sub-transaction's ERP rule, not on the bill/invoice. `matchApAr` always sends `accounts: { scope: SUB_TRANSACTION, depositAccountId }` (the deprecated `BILL` scope and the top-level `depositAccountId` are gone) and selects `accountsScope` in the results. The payment account is picked from the ERP's integration accounts that are eligible for the payment (`eligibleForBillPayment` / `eligibleForInvoicePayment`); the step that reused the bill/invoice's `depositAccount` is removed
+- `tres-invoice-bill-matching` — fixed the `erpInvoices` lookup's `$id` variable type (`ID`, not `Float`)
+
 ## [1.12.1] - 2026-06-28
 
 ### Changed
